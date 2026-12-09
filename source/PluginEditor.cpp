@@ -11,9 +11,9 @@ static const Rectangle<int> kCircuit { 340, 106, 280, 296 };
 static const Rectangle<int> kOut { 636, 106, 300, 130 };
 
 static const char* kDescriptions[] = {
-    "a valve tape preamp. treble goes in hot and comes back out, so even hard clipping stays smooth.",
-    "a british console channel. transformer weight below, air on top.",
-    "an early germanium channel. thick and a little dark, it never quite squares off.",
+    "a valve tape preamp. pentodes into one output valve with feedback, so even hard clipping stays smooth.",
+    "a british console channel. silicon class a, transformer weight below, air on top.",
+    "an early germanium channel. thick and a little dark, its leakage means it never quite squares off.",
     "one valve, even harmonics. the bias moves with the signal, so the punch survives.",
     "the hungrier valve. bright and hot, and it breaks up when you lean on it.",
 };

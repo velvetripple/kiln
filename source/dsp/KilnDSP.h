@@ -249,6 +249,18 @@ inline double softSat(double t, double hard) {
     return s4 + (s8 - s4) * std::min(hard - 1.0, 1.0);
 }
 
+// W(e^z), the Lambert W function of an exponential: solves w + ln w = z. Used for the
+// degenerated bipolar transistor, whose current obeys v = Vt ln(i/Is) + Re i exactly.
+inline double lambertWexp(double z) {
+    if (z < -30.0) return std::exp(z);
+    double w = z > 1.0 ? z - std::log(z) : std::log1p(std::exp(z));
+    for (int k = 0; k < 2; ++k) {                                   // Halley: cubic convergence from a close start
+        const double f = w + std::log(w) - z, d1 = 1.0 + 1.0 / w, d2 = -1.0 / (w * w);
+        w -= 2.0 * f * d1 / (2.0 * d1 * d1 - f * d2);
+    }
+    return w;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Character: the imperfections of one physical unit
 // ─────────────────────────────────────────────────────────────────────────────
@@ -352,6 +364,34 @@ inline UnitSheet describeUnit(uint32_t serial, int style, double character, cons
     return u;
 }
 
+// A circuit's transfer curve, tabulated for cubic Hermite interpolation. Used when CHARACTER
+// is 0: every core then has the nominal parts, so its curve is fixed and can be built once,
+// off the audio thread. With CHARACTER up, each channel's parts differ and drift, and the
+// core evaluates the exact law instead.
+struct ShapeTable {
+    static constexpr double kLo = -24.0, kHi = 24.0;
+    static constexpr int kPerUnit = 256;
+    std::vector<double> y, d;
+    template <class F> void build(F&& fn) {
+        const int n = static_cast<int>((kHi - kLo) * kPerUnit) + 2;
+        y.resize(static_cast<size_t>(n)); d.resize(static_cast<size_t>(n));
+        const double h = 1.0 / kPerUnit, e = 1e-4 * h;
+        for (int i = 0; i < n; ++i) {
+            const double v = kLo + i * h;
+            y[static_cast<size_t>(i)] = fn(v);
+            d[static_cast<size_t>(i)] = (fn(v + e) - fn(v - e)) / (2.0 * e) * h;   // slope per cell
+        }
+    }
+    bool empty() const { return y.empty(); }
+    inline double eval(double v) const {
+        const double t = (v - kLo) * kPerUnit;
+        const int i = static_cast<int>(t);
+        const double f = t - i, f2 = f * f, f3 = f2 * f;
+        const size_t k = static_cast<size_t>(i);
+        return (2 * f3 - 3 * f2 + 1) * y[k] + (f3 - 2 * f2 + f) * d[k] + (-2 * f3 + 3 * f2) * y[k + 1] + (f3 - f2) * d[k + 1];
+    }
+};
+
 // One style core at the oversampled rate. Unity small-signal gain by design:
 // everything the circuit adds is distortion, dynamics and the voicing EQ.
 struct StyleCore {
@@ -374,6 +414,12 @@ struct StyleCore {
     double ppAmt = 0, ppDrive = 1, ppInvDrive = 1, ppHard = 0;
     int type = 0;
     double knee2 = 0.01, imax = 0, imaxHard = 1, leak = 0;
+    double vt = 0.05, re = 1.0, reOverVt = 20.0, logReOverVt = 3.0, invVt = 20.0;   // bipolar law
+    double nfbG = 1.0, nfbB = 0.0, yPrev = 0.0;
+    long nfbIters = 0;
+    const ShapeTable* tab = nullptr;               // set by the engine at CHARACTER 0: the stage curve
+    const ShapeTable* clTab = nullptr;             // ... and, with feedback, the closed-loop curve
+    double ePrev = 0.0, sPrev = 0.0, dPrev = 1.0;    // global feedback: open-loop gain, return ratio, warm start
 
     // character (all inert at CHARACTER = 0)
     double ppEps = 0.0;                    // push-pull imbalance
@@ -392,6 +438,16 @@ struct StyleCore {
             const double L = u >= 0.0 ? railP : railN;
             return L * softSat(u / L, hard);
         }
+        if (type == 2) {
+            // Bipolar transistor with emitter degeneration: base drive u = Vt ln(i/Is) + Re i.
+            // Exponential (soft) towards cutoff, near-linear once Re dominates, then the
+            // collector bottoms out against the supply (the ceiling, imax).
+            // Scaled so the idle current is 1 at u = 0:  u = Vt ln i + Re (i - 1)
+            //   =>  i = (Vt/Re) W( (Re/Vt) exp((u + Re)/Vt) )
+            double ic = lambertWexp(logReOverVt + (u + re) * invVt) / reOverVt;
+            if (imax > 0.0) ic = imax * softSat(ic / imax, imaxHard);
+            return ic;
+        }
         if (u > 0.0) u = railP * softSat(u / railP, 0.5);
         const double v = u + railN;
         const double vp = 0.5 * (v + std::sqrt(v * v + knee2));
@@ -400,10 +456,62 @@ struct StyleCore {
         return ip;
     }
 
+    // The stage on its own, normalised to unity slope at the operating point.
+    inline double shapeFast(double v) const {
+        return (tab != nullptr && v > ShapeTable::kLo && v < ShapeTable::kHi - 0.01) ? tab->eval(v) : shape(v);
+    }
+    inline double stage(double u) const {
+        double y = (shapeFast(u + bias) - shapeAtBias) * slopeInv;
+        if (leak > 0.0) y += leak * (u - y);
+        return y;
+    }
+
+    // Global negative feedback round the stage: y = S(G (x - B y)), solved per sample by
+    // Newton's method from the previous sample's answer (at the oversampled rate it moves little).
+    // The closed loop solved to convergence for one input (used to build the table).
+    double closedLoopExact(double x, double y) const {
+        for (int k = 0; k < 60; ++k) {
+            const double e = nfbG * (x - nfbB * y), h = 1e-6 * (1.0 + std::abs(e));
+            const double s0 = stage(e), d = (stage(e + h) - stage(e - h)) / (2.0 * h);
+            const double step = (y - s0) / (1.0 + nfbG * nfbB * std::max(0.0, d));
+            y -= step;
+            if (std::abs(step) < 1e-13) break;
+        }
+        return y;
+    }
+
+    inline double closedLoop(double x) {
+        if (clTab != nullptr && x > ShapeTable::kLo && x < ShapeTable::kHi - 0.01) {
+            const double y = clTab->eval(x);
+            yPrev = y; ePrev = nfbG * (x - nfbB * y); sPrev = y;
+            return y;
+        }
+        // Chord-Newton from the last sample's answer. The slope is a free secant through the
+        // last two operating points (at the oversampled rate they sit close together).
+        double y = yPrev;
+        double e = nfbG * (x - nfbB * y);
+        double s0 = stage(e);
+        const double de = e - ePrev;
+        if (std::abs(de) > 1e-6) dPrev = std::max(0.0, (s0 - sPrev) / de);
+        const double inv = 1.0 / (1.0 + nfbG * nfbB * dPrev);
+        for (int k = 0; k < 4; ++k) {
+            const double step = (y - s0) * inv;
+            y -= step;
+            if (std::abs(step) < 1e-7) break;          // -140 dB: inaudible
+            e = nfbG * (x - nfbB * y);
+            s0 = stage(e);
+            ++nfbIters;
+        }
+        ePrev = e; sPrev = s0;
+        yPrev = y;
+        return y;
+    }
+
     // tol/character: this channel's parts and how much of their spread to apply (0 = reference).
     void prepare(const double* params, double sampleRateOS, const Tolerance* tol = nullptr, double character = 0.0,
                  double sagScale = 0.0, double mainsHz = 60.0) {
         p = params; fs = sampleRateOS;
+        tab = nullptr; clTab = nullptr;
         const double ch = tol != nullptr ? clampd(character, 0.0, 1.0) : 0.0;
         static const Tolerance zero {};
         const Tolerance& t = ch > 0.0 ? *tol : zero;
@@ -436,15 +544,27 @@ struct StyleCore {
         bias = p[P_BIAS] + ch * (kTolBiasRel * std::abs(p[P_BIAS]) * t.bias + kTolBiasAbs * t.biasAbs);
         railP = std::max(1e-3, p[P_RAIL_POS] * (1.0 + kTolRail * ch * t.railP));
         railN = std::max(1e-3, p[P_RAIL_NEG] * (1.0 + kTolRail * ch * t.railN));
-        type = p[P_TYPE] > 0.5 ? 1 : 0;
+        type = p[P_TYPE] > 1.5 ? 2 : (p[P_TYPE] > 0.5 ? 1 : 0);
         hard = type == 0 ? clampd(p[P_HARD], 0.0, 2.0) : std::max(1e-4, p[P_HARD]);
         knee2 = hard * hard;
         imax = 0.0;
         imaxHard = clampd(p[P_IMAX_HARD], 0.0, 2.0);
-        if (type == 1 && p[P_IMAX] > 0.0) {
-            const double v0 = bias + railN, vp0 = 0.5 * (v0 + std::sqrt(v0 * v0 + knee2));
-            imax = p[P_IMAX] * vp0 * std::sqrt(vp0);
+        vt = std::max(1e-3, p[P_VT]);
+        re = railN;                                   // transistor law: RAIL_NEG is the emitter degeneration
+        reOverVt = re / vt;
+        logReOverVt = std::log(reOverVt);
+        invVt = 1.0 / vt;
+        if (p[P_IMAX] > 0.0) {
+            if (type == 1) {
+                const double v0 = bias + railN, vp0 = 0.5 * (v0 + std::sqrt(v0 * v0 + knee2));
+                imax = p[P_IMAX] * vp0 * std::sqrt(vp0);
+            } else if (type == 2) {
+                imax = p[P_IMAX] * shape(bias);      // shape() has no ceiling yet: this is the idle current
+            }
         }
+        nfbG = 1.0 + std::max(0.0, p[P_NFB]);
+        nfbB = (nfbG - 1.0) / nfbG;                   // closed-loop small-signal gain = G / (1 + G B) = 1
+        yPrev = 0.0;
         leak = clampd(p[P_LEAK], 0.0, 0.5);
         biasStatic = bias;
         shapeAtBias = shape(bias);
@@ -487,7 +607,7 @@ struct StyleCore {
     void reset() {
         emphPre.reset(); emphPost.reset(); focusPre.reset(); focusPost.reset();
         xfInt.reset(); hp.reset(); ls.reset(); hs.reset(); lp.reset();
-        vc = 0.0;
+        vc = 0.0; yPrev = 0.0; ePrev = 0.0; sPrev = 0.0; dPrev = 1.0;
         sagEnv = 0.0; V = 1.0; ripPhase = 0.0;
     }
 
@@ -519,14 +639,10 @@ struct StyleCore {
         // Asymmetric gain stage around its bias point, normalised to unity slope.
         // A sagging supply scales the rails by V: the stage clips earlier under load.
         double y;
-        if (sagMax > 0.0) {
-            const double u = x / V;
-            y = (shape(u + bias) - shapeAtBias) * slopeInv;
-            if (leak > 0.0) y += leak * (u - y);
-            y *= V;
-        } else {
-            y = (shape(x + bias) - shapeAtBias) * slopeInv;
-            if (leak > 0.0) y += leak * (x - y);
+        {
+            const double u = sagMax > 0.0 ? x / V : x;
+            y = nfbG > 1.0 ? closedLoop(u) : stage(u);
+            if (sagMax > 0.0) y *= V;
         }
 
         // Symmetric (push-pull style) output stage. Mismatched halves let some even harmonics through.
@@ -614,6 +730,16 @@ public:
         styleFadeLen = std::max(1, static_cast<int>(0.015 * fsOS));
         // smoothing coefficient per sub-block (~40 ms)
         smoothCoef = 1.0 - std::exp(-static_cast<double>(kSub) / (0.040 * fs));
+        for (int st = 0; st < kNumStyles; ++st) {        // the nominal curves, for CHARACTER 0
+            StyleCore nominal;
+            nominal.prepare(kStyleTable[st], fsOS);
+            shapeTables[st].build([&](double v) { return nominal.shape(v); });
+            loopTables[st] = ShapeTable();
+            if (kStyleTable[st][P_NFB] > 0.0) {
+                double warm = 0.0;                       // continuation along the curve from its left end
+                loopTables[st].build([&](double x) { warm = nominal.closedLoopExact(x, warm); return warm; });
+            }
+        }
         prepared = true;
         reset();
     }
@@ -743,6 +869,10 @@ private:
 
     void prepareCore(Channel& c) {
         c.core.prepare(kStyleTable[activeStyle], fsOS, &c.tol, sChar, kFlavour[activeStyle].sag, unitMains);
+        if (sChar <= 0.0) {
+            c.core.tab = &shapeTables[activeStyle];
+            if (!loopTables[activeStyle].empty()) c.core.clTab = &loopTables[activeStyle];
+        }
         preparedChar = sChar;
     }
 
@@ -893,6 +1023,7 @@ private:
     int maxBlock = 512, os = 2, latency = 0;
     bool prepared = false;
     Channel ch[kMaxChannels];
+    ShapeTable shapeTables[kNumStyles], loopTables[kNumStyles];
     std::vector<double> osBuf;
 
     Params target, cur;
