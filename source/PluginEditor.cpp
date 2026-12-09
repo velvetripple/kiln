@@ -127,7 +127,7 @@ void KilnAudioProcessorEditor::paint (Graphics& g)
     // footer
     text (g, juce::String::fromUTF8 ("VR \xc2\xb7 KILN \xc2\xb7 MMXXVI"), { (float) kWidth - 260.0f, 670.0f, 236.0f, 20.0f },
           f.mono (9.5f, 0.08f), col::hair (0.4f), Justification::centredRight);
-    text (g, "made by hand, in arizona.", { 640.0f, 670.0f, 200.0f, 20.0f }, f.body (11.0f), col::hair (0.35f), Justification::centredLeft);
+    text (g, "designed in arizona.", { 640.0f, 670.0f, 200.0f, 20.0f }, f.body (11.0f), col::hair (0.35f), Justification::centredLeft);
 }
 
 void KilnAudioProcessorEditor::resized()
