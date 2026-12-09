@@ -27,6 +27,8 @@ In Logic: **Audio FX > Audio Units > Velvet Ripple > Kiln**.
 
 ## Using it
 
+The interface is drawn as a piece of studio hardware: bakelite knobs with brass caps on a screen-printed scale, latching push buttons with jewel lamps, piano-key circuit selectors, screens and a VU meter behind glass in screwed bezels. All of it is rendered in code (`source/ui/VRDepth.h`), so it stays sharp at any size and ships no image files.
+
 | Part | What it shows / does |
 |---|---|
 | **01 · Shape** | The frequency curve of the filters. Drag the handles: **low cut** and **tone** act *before* the circuit (they change what distorts), **high cut** acts *after* it (it tames fizz). Double-click a handle to reset. **Bump** adds a tape-style head bump at the low cut; **Steep** makes the high cut 30 dB/oct |
@@ -35,6 +37,23 @@ In Logic: **Audio FX > Audio Units > Velvet Ripple > Kiln**.
 | **Mix / Output / Auto** | Parallel blend (time-aligned, so no phasing), output level, and loudness-matched gain compensation |
 | **Circuits** | **Tape** (valve tape preamp: smooth, odd) · **Desk** (console channel: weight, air) · **Germanium** (thick, dark) · **Triode** (even, punchy) · **Pentode** (hot, bright) |
 | **Oversampling** | 1x / 2x / 4x / 8x. 8x is the default: about 2% of one CPU core, 62 samples of latency |
+| **04 · Character** | How much of a real, individual unit you hear (below). The tag shows which unit this instance is; click it to swap for another off the shelf. **Mains** sets the hum to 60 Hz or 50 Hz |
+
+### Character
+
+No two pieces of analog gear are the same, and the differences are part of how they sound. At 0 (**Pristine**, the default) Kiln is the fitted reference, bit-identical to v1.0. Turning **Character** up brings in the imperfections of one physical box:
+
+| Imperfection | How it's modelled | At 100% |
+|---|---|---|
+| Part tolerances | Every component that sets the sound is drawn from a tolerance (drive, bias point, clip rails, filter corners, conduction threshold, output level) separately for each channel, seeded by the unit's serial number | about 0.35 dB drive, 5% capacitor and 3% headroom spread per channel; the record and playback emphasis networks no longer cancel exactly |
+| Push-pull imbalance | The two halves of the output stage are mismatched, so some even harmonics leak through | 8% imbalance |
+| Thermal drift | The bias point and gain wander slowly (an Ornstein-Uhlenbeck walk with a 6 s time constant, partly shared between channels as in one warm box) | about 0.1 dB of slow level movement, plus shifting harmonic balance |
+| Supply sag | Current follows the drive; the rails droop over ~30 ms and recover over ~300 ms, so transients get through before the squash, and the droop ripples at twice the mains frequency | up to 10% on the valve circuits, 2% on the regulated console |
+| Hiss | White plus 1/f noise at the gain stage (after the tape pre-emphasis, so the de-emphasis darkens it), and input-stage noise that rises with drive | -76 dBFS (tape) to -92 dBFS (console) |
+| Hum | Mains fundamental, second harmonic and rectifier buzz, with this unit's own phase and mix | -90 dBFS (triode) to -104 dBFS (console) |
+| Crosstalk | Capacitive bleed between channels, rising 6 dB/oct above 1.5 kHz | -58 dB |
+
+Each new instance is a different unit; the serial number is saved with the session, so a mix always recalls the same box. `tools/character_test.cpp` measures all of the above.
 
 ## Project layout
 
